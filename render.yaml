@@ -1,0 +1,57 @@
+services:
+  - type: web
+    name: bidtitans-api
+    runtime: python
+    rootDir: backend
+    region: oregon
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: UPLOAD_DIR
+        value: /tmp/bidtitans-uploads
+      - key: JOB_REFRESH_INTERVAL_MINUTES
+        value: "360"
+      - key: JOB_REFRESH_ON_STARTUP
+        value: "true"
+      - key: JOB_REFRESH_KEYWORDS
+        value: full stack,fullstack,software engineer,web developer
+      - key: JOB_SCRAPE_MAX_RETRIES
+        value: "2"
+      - key: JOB_SCRAPE_RETRY_DELAY_SECONDS
+        value: "1"
+      - key: JOB_SCRAPE_TIMEOUT_SECONDS
+        value: "12"
+      - key: JOOBLE_API_KEY
+        value: ""
+      - key: CAREERJET_API_KEY
+        value: ""
+      - key: CAREERJET_LOCALE_CODE
+        value: en_US
+      - key: ADZUNA_APP_ID
+        value: ""
+      - key: ADZUNA_APP_KEY
+        value: ""
+      - key: ADZUNA_COUNTRY
+        value: us
+      - key: SMTP_HOST
+        value: ""
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        value: ""
+      - key: SMTP_PASSWORD
+        value: ""
+      - key: SMTP_FROM
+        value: ""
+      - key: SMTP_TLS
+        value: "true"
