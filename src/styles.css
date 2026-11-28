@@ -707,7 +707,9 @@ h1 {
 @media (max-width: 680px) {
   .login-page {
     grid-template-columns: 1fr;
-    background: #fbfcff;
+    background:
+      linear-gradient(rgba(5, 10, 23, 0.38), rgba(5, 10, 23, 0.62)),
+      url("/assets/bidtitans-login.jpg") center / cover no-repeat;
   }
 
   .login-showcase {
@@ -718,11 +720,19 @@ h1 {
     min-height: 100vh;
     align-items: start;
     padding: 26px 24px 34px;
+    background: transparent;
   }
 
   .login-panel-inner {
     max-width: 460px;
     margin: auto;
+    padding: 24px;
+    border: 1px solid rgba(255, 255, 255, 0.72);
+    border-radius: 18px;
+    background: rgba(251, 252, 255, 0.94);
+    box-shadow: 0 18px 50px rgba(5, 10, 23, 0.28);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
 
   .login-mobile-brand {
