@@ -1,16 +1,18 @@
 import json
 import hashlib
+import html
 import ipaddress
 import logging
 import os
 import re
+import socket
 import time
 import urllib.robotparser
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -26,6 +28,10 @@ MAX_HIRING_CAFE_PAGES = 5
 MAX_ATS_BOARDS = 20
 MAX_CONFIGURED_ATS_BOARDS = 500
 MAX_ATS_JOBS_PER_BOARD = 250
+MAX_MANUAL_JOB_URLS = 50
+MAX_MANUAL_JOB_PAGE_BYTES = 2_000_000
+MANUAL_JOB_REQUEST_DELAY_SECONDS = 1
+MAX_MANUAL_JOB_REDIRECTS = 5
 MAX_JOOBLE_QUERIES = 5
 MAX_JOOBLE_JOBS_PER_QUERY = 100
 JOOBLE_API_URL = "https://jooble.org/api"
@@ -122,16 +128,27 @@ def _posting_date(posting: dict) -> datetime | None:
 
 
 def _is_posted_within_last_24_hours(value, now: datetime | None = None) -> bool:
+    return _is_posted_within_days(value, 1, now)
+
+
+def _is_posted_within_days(
+    value,
+    days: int,
+    now: datetime | None = None,
+) -> bool:
     posted_at = _parse_posted_at(value)
     if posted_at is None:
         return False
     current_time = _parse_posted_at(now) if now is not None else datetime.now(timezone.utc)
-    return current_time - timedelta(hours=24) <= posted_at <= current_time
+    return current_time - timedelta(days=days) <= posted_at <= current_time
 
 
 def _job_postings(value):
     if isinstance(value, dict):
-        if value.get("@type") in ("JobPosting", ["JobPosting"]):
+        posting_type = value.get("@type")
+        if posting_type == "JobPosting" or (
+            isinstance(posting_type, list) and "JobPosting" in posting_type
+        ):
             yield value
         for child in value.values():
             yield from _job_postings(child)
@@ -214,6 +231,375 @@ def _job_result(
         "url": url,
         "posted_at": posted_at,
     }
+
+
+class _ManualJobRequestBlocked(Exception):
+    pass
+
+
+def _validate_manual_job_url(value: str, public_host_cache: dict[str, bool]) -> str:
+    if len(value) > 2048:
+        raise ValueError("Job links must be 2048 characters or fewer.")
+    parsed = urlparse(value.strip())
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("Enter a valid HTTPS job link.") from error
+    if (
+        parsed.scheme.casefold() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or port not in (None, 443)
+    ):
+        raise ValueError("Only public HTTPS job links on the standard port are supported.")
+
+    host = parsed.hostname.rstrip(".").casefold()
+    if host not in public_host_cache:
+        try:
+            address = ipaddress.ip_address(host)
+            addresses = [address]
+        except ValueError:
+            if host in {"localhost"} or host.endswith((".localhost", ".local", ".internal")):
+                addresses = []
+            else:
+                try:
+                    addresses = [
+                        ipaddress.ip_address(item[4][0])
+                        for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                    ]
+                except (OSError, ValueError):
+                    addresses = []
+        public_host_cache[host] = bool(addresses) and all(
+            address.is_global for address in addresses
+        )
+    if not public_host_cache[host]:
+        raise ValueError("The link host could not be verified as a public Internet address.")
+
+    netloc = f"[{host}]" if ":" in host else host
+    return urlunparse(("https", netloc, parsed.path or "/", parsed.params, parsed.query, ""))
+
+
+def _manual_job_robots(client, origin: str, robots_cache: dict):
+    if origin in robots_cache:
+        return robots_cache[origin]
+    try:
+        response = client.get(
+            f"{origin}/robots.txt",
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as error:
+        raise ValueError(f"Could not check robots.txt ({type(error).__name__}).") from error
+    if response.status_code in {403, 429}:
+        raise _ManualJobRequestBlocked(
+            f"Stopped after robots.txt returned HTTP {response.status_code} for {origin}."
+        )
+    if response.status_code not in {200, 404, 410}:
+        raise ValueError(f"Could not verify robots.txt (HTTP {response.status_code}).")
+    parser = urllib.robotparser.RobotFileParser()
+    parser.set_url(f"{origin}/robots.txt")
+    parser.parse(response.text.splitlines() if response.status_code == 200 else [])
+    robots_cache[origin] = parser
+    return parser
+
+
+def _fetch_manual_job_page(client, value: str, robots_cache: dict, public_host_cache: dict):
+    current_url = value
+    for redirect_count in range(MAX_MANUAL_JOB_REDIRECTS + 1):
+        current_url = _validate_manual_job_url(current_url, public_host_cache)
+        parsed = urlparse(current_url)
+        origin = f"https://{parsed.netloc}"
+        robots = _manual_job_robots(client, origin, robots_cache)
+        if not robots.can_fetch(USER_AGENT, current_url):
+            raise ValueError("robots.txt disallows this job page.")
+
+        try:
+            with client.stream("GET", current_url, follow_redirects=False) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise ValueError("The job page returned a redirect without a destination.")
+                    if redirect_count >= MAX_MANUAL_JOB_REDIRECTS:
+                        raise ValueError("The job page exceeded the redirect limit.")
+                    current_url = urljoin(current_url, location)
+                    continue
+                if response.status_code in {403, 429}:
+                    raise _ManualJobRequestBlocked(
+                        f"Stopped after a job page returned HTTP {response.status_code}."
+                    )
+                if response.status_code != 200:
+                    raise ValueError(f"Job page returned HTTP {response.status_code}.")
+                try:
+                    content_length = int(response.headers.get("content-length", "0"))
+                except ValueError:
+                    content_length = 0
+                if content_length > MAX_MANUAL_JOB_PAGE_BYTES:
+                    raise ValueError("The job page is larger than the 2 MB import limit.")
+                content = bytearray()
+                for chunk in response.iter_bytes():
+                    content.extend(chunk)
+                    if len(content) > MAX_MANUAL_JOB_PAGE_BYTES:
+                        raise ValueError("The job page is larger than the 2 MB import limit.")
+                return bytes(content), response.headers.get("content-type", ""), current_url
+        except httpx.HTTPError as error:
+            raise ValueError(f"Job page request failed ({type(error).__name__}).") from error
+    raise ValueError("The job page exceeded the redirect limit.")
+
+
+def _manual_job_posting(content: bytes, content_type: str, page_url: str) -> dict:
+    payloads = []
+    soup = None
+    if "json" in content_type.casefold() and "html" not in content_type.casefold():
+        try:
+            payloads.append(json.loads(content))
+        except (ValueError, json.JSONDecodeError):
+            raise ValueError("The job page returned invalid JSON.")
+    else:
+        soup = BeautifulSoup(content, "html.parser")
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                payloads.append(json.loads(script.string or script.get_text()))
+            except (ValueError, json.JSONDecodeError):
+                continue
+
+    posting = next(
+        (job for payload in payloads for job in _job_postings(payload)),
+        None,
+    )
+    if posting is None:
+        if (
+            soup is None
+            or (urlparse(page_url).hostname or "").casefold()
+            not in {"jobs.smartrecruiters.com", "careers.smartrecruiters.com"}
+        ):
+            raise ValueError("No structured JobPosting data was found on this page.")
+        return _manual_smartrecruiters_job(soup, page_url)
+
+    organization = posting.get("hiringOrganization")
+    company = (
+        organization.get("name", "")
+        if isinstance(organization, dict)
+        else str(organization or "")
+    ).strip()
+    title = str(posting.get("title") or "").strip()
+    if not title or not company:
+        raise ValueError("The page is missing a job title or company in its JobPosting data.")
+    location = _location_text(posting.get("jobLocation"))
+    job_location_type = posting.get("jobLocationType")
+    if not location and str(job_location_type or "").casefold() == "telecommute":
+        location = "Remote"
+
+    result = _job_result(
+        source="Manual",
+        source_id=posting.get("identifier"),
+        title=title,
+        company=company,
+        location=location,
+        description=posting.get("description", ""),
+        url=page_url,
+        posted_at=_posting_date(posting),
+        salary=_salary_text(posting.get("baseSalary")),
+        remote=(
+            str(job_location_type or "").casefold() == "telecommute"
+            or _remote_flag(location, str(posting.get("description") or ""))
+        ),
+    )
+    result.pop("apply_url", None)
+    return result
+
+
+def _greenhouse_manual_reference(url: str) -> tuple[str, str] | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    parts = [part for part in parsed.path.split("/") if part]
+    if host == "my.greenhouse.io" and len(parts) >= 3 and parts[0].casefold() == "jobs":
+        company_slug, posting_part = parts[1], parts[2]
+    elif (
+        host in {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
+        and len(parts) >= 3
+        and parts[1].casefold() == "jobs"
+    ):
+        company_slug, posting_part = parts[0], parts[2]
+    else:
+        return None
+    posting_id = re.match(r"^(\d+)(?:-|$)", posting_part)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", company_slug) or posting_id is None:
+        return None
+    return company_slug, posting_id.group(1)
+
+
+def _manual_greenhouse_job(content: bytes, input_url: str, expected_job_id: str) -> dict:
+    try:
+        posting = json.loads(content)
+    except (ValueError, json.JSONDecodeError) as error:
+        raise ValueError("Greenhouse returned invalid job data.") from error
+    if not isinstance(posting, dict) or str(posting.get("id") or "") != expected_job_id:
+        raise ValueError("Greenhouse did not return the job matching this link.")
+
+    title = str(posting.get("title") or "").strip()
+    company = str(posting.get("company_name") or "").strip()
+    if not title or not company:
+        raise ValueError("Greenhouse job data is missing the title or company.")
+    location = _location_text(posting.get("location"))
+    description = BeautifulSoup(
+        html.unescape(str(posting.get("content") or posting.get("description") or "")),
+        "html.parser",
+    ).get_text(" ", strip=True)
+    job_url = _public_ats_url(
+        posting.get("absolute_url"),
+        input_url,
+        {
+            "boards.greenhouse.io",
+            "job-boards.greenhouse.io",
+            "job-boards.eu.greenhouse.io",
+        },
+    )
+    result = _job_result(
+        source="Manual",
+        source_id=expected_job_id,
+        title=title,
+        company=company,
+        location=location,
+        description=description,
+        url=job_url,
+        posted_at=_parse_posted_at(posting.get("first_published") or posting.get("updated_at")),
+        salary=_greenhouse_salary_text(posting.get("pay_input_ranges")),
+    )
+    result.pop("apply_url", None)
+    return result
+
+
+def _manual_smartrecruiters_job(soup: BeautifulSoup, page_url: str) -> dict:
+    def meta_value(name: str, *, property_name: bool = False) -> str:
+        attribute = "property" if property_name else "name"
+        element = soup.find("meta", attrs={attribute: name})
+        if element is None:
+            return ""
+        return str(element.get("content") or element.get("value") or "").strip()
+
+    title = meta_value("og:title", property_name=True)
+    company = meta_value("og:site_name", property_name=True)
+    description = meta_value("og:description", property_name=True) or meta_value("description")
+    location = ""
+    posted_value = ""
+    for index in range(1, 6):
+        label = meta_value(f"twitter:label{index}").casefold()
+        value = meta_value(f"twitter:data{index}")
+        if label == "location":
+            location = value
+        elif label == "posted":
+            posted_value = value
+    if not title or not company:
+        raise ValueError("SmartRecruiters page metadata is missing the job title or company.")
+
+    posted_at = _parse_posted_at(posted_value)
+    if posted_at is None and posted_value:
+        for date_format in ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
+            try:
+                posted_at = datetime.strptime(posted_value, date_format).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+
+    result = _job_result(
+        source="Manual",
+        source_id=meta_value("sr:job-ad-id"),
+        title=title,
+        company=company,
+        location=location,
+        description=description,
+        url=page_url,
+        posted_at=posted_at,
+    )
+    result.pop("apply_url", None)
+    return result
+
+
+def _scrape_manual_job_links(client, urls: list[str]):
+    results = []
+    failures = []
+    stopped = None
+    robots_cache = {}
+    public_host_cache = {}
+    seen_urls = set()
+    requested_pages = 0
+
+    for index, raw_url in enumerate(urls):
+        url = str(raw_url or "").strip()
+        try:
+            validated_url = _validate_manual_job_url(url, public_host_cache)
+            url_key = _apply_manual_url_key(validated_url)
+            if url_key in seen_urls:
+                failures.append({"url": url, "reason": "This link was already included in the batch."})
+                continue
+            seen_urls.add(url_key)
+            if requested_pages:
+                time.sleep(MANUAL_JOB_REQUEST_DELAY_SECONDS)
+            requested_pages += 1
+            greenhouse_reference = _greenhouse_manual_reference(validated_url)
+            if greenhouse_reference:
+                input_origin = f"https://{urlparse(validated_url).netloc}"
+                input_robots = _manual_job_robots(client, input_origin, robots_cache)
+                if not input_robots.can_fetch(USER_AGENT, validated_url):
+                    raise ValueError("robots.txt disallows this Greenhouse job link.")
+                company_slug, job_id = greenhouse_reference
+                api_url = (
+                    "https://boards-api.greenhouse.io/"
+                    f"v1/boards/{company_slug}/jobs/{job_id}"
+                    "?content=true&pay_transparency=true"
+                )
+                content, _, _ = _fetch_manual_job_page(
+                    client,
+                    api_url,
+                    robots_cache,
+                    public_host_cache,
+                )
+                results.append(_manual_greenhouse_job(content, validated_url, job_id))
+            else:
+                content, content_type, page_url = _fetch_manual_job_page(
+                    client,
+                    validated_url,
+                    robots_cache,
+                    public_host_cache,
+                )
+                results.append(_manual_job_posting(content, content_type, page_url))
+        except _ManualJobRequestBlocked as error:
+            failures.append({"url": url, "reason": str(error)})
+            stopped = str(error)
+            for remaining_url in urls[index + 1:]:
+                failures.append({
+                    "url": str(remaining_url or "").strip(),
+                    "reason": "Not requested because the batch stopped after an HTTP 403 or 429 response.",
+                })
+            break
+        except ValueError as error:
+            failures.append({"url": url, "reason": str(error)})
+        except httpx.HTTPError as error:
+            failures.append({"url": url, "reason": f"Job page request failed ({type(error).__name__})."})
+    return results, failures, stopped
+
+
+def _apply_manual_url_key(url: str) -> str:
+    parsed = urlparse(url)
+    return urlunparse((
+        parsed.scheme.casefold(),
+        parsed.netloc.casefold(),
+        parsed.path.rstrip("/") or "/",
+        parsed.params,
+        parsed.query,
+        "",
+    ))
+
+
+def scrape_manual_job_links(urls: list[str]):
+    if len(urls) > MAX_MANUAL_JOB_URLS:
+        raise ValueError(f"Enter no more than {MAX_MANUAL_JOB_URLS} job links.")
+    with httpx.Client(
+        timeout=12,
+        follow_redirects=False,
+        headers={"User-Agent": USER_AGENT},
+    ) as client:
+        return _scrape_manual_job_links(client, urls)
 
 
 def _request_with_retry(client, method: str, url: str, **kwargs):
@@ -317,7 +703,7 @@ def _salary_text(value) -> str:
         return "Not listed"
     minimum = details.get("minValue")
     maximum = details.get("maxValue")
-    currency = details.get("currency") or "USD"
+    currency = details.get("currency") or value.get("currency") or "USD"
     if minimum is not None and maximum is not None:
         return f"{currency} {minimum} to {maximum}"[:200]
     if minimum is not None or maximum is not None:
@@ -1133,16 +1519,52 @@ def _matches_keywords(keywords: list[str], *values) -> bool:
     return not keywords or any(keyword in text for keyword in keywords)
 
 
-def _jooble_jobs(client, keywords, errors):
+def _matches_location(location: str, job_location: str) -> bool:
+    query_tokens = _normalized(location).split()
+    if not query_tokens:
+        return True
+    available_tokens = set(_normalized(job_location).split())
+    return bool(available_tokens) and all(token in available_tokens for token in query_tokens)
+
+
+def _matches_job_location(location: str, job: dict, country_code: str | None) -> bool:
+    if _matches_location(location, str(job.get("location") or "")):
+        return True
+    return bool(country_code and job.get("source") == "Adzuna")
+
+
+def _matches_workplace_type(job: dict, workplace_type: str) -> bool:
+    if workplace_type == "any":
+        return True
+    text = f"{job.get('location') or ''} {job.get('description') or ''}"
+    if workplace_type == "hybrid":
+        return bool(re.search(r"\bhybrid\b", text, re.IGNORECASE))
+    if workplace_type == "remote":
+        return bool(job.get("remote")) or _remote_flag(text)
+    if workplace_type == "onsite":
+        return bool(re.search(
+            r"\b(on[\s-]?site|in[\s-]?person|office[\s-]?based|field[\s-]?based)\b",
+            text,
+            re.IGNORECASE,
+        ))
+    raise ValueError("Workplace type must be any, remote, hybrid, or onsite.")
+
+
+def _jooble_jobs(client, keywords, errors, location=""):
     api_key = os.getenv("JOOBLE_API_KEY", "").strip()
     if not api_key:
         return []
     results = []
     for keyword in keywords[:MAX_JOOBLE_QUERIES]:
         try:
-            response = _request_with_retry(client, "POST",
+            query = {"keywords": keyword, "page": "1"}
+            if location:
+                query["location"] = location
+            response = _request_with_retry(
+                client,
+                "POST",
                 f"{JOOBLE_API_URL}/{api_key}",
-                json={"keywords": keyword, "page": "1"},
+                json=query,
             )
             response.raise_for_status()
             payload = response.json()
@@ -1201,7 +1623,7 @@ def _jooble_jobs(client, keywords, errors):
     return results
 
 
-def _careerjet_jobs(client, keywords, errors, user_ip, user_agent, referer):
+def _careerjet_jobs(client, keywords, errors, user_ip, user_agent, referer, location=""):
     api_key = os.getenv("CAREERJET_API_KEY", "").strip()
     if not api_key:
         return []
@@ -1233,14 +1655,19 @@ def _careerjet_jobs(client, keywords, errors, user_ip, user_agent, referer):
     results = []
     for keyword in keywords[:MAX_CAREERJET_QUERIES]:
         try:
-            response = _request_with_retry(client, "GET",
+            params = {
+                "locale_code": locale_code,
+                "keywords": keyword,
+                "user_ip": str(address),
+                "user_agent": user_agent[:500],
+            }
+            if location:
+                params["location"] = location
+            response = _request_with_retry(
+                client,
+                "GET",
                 CAREERJET_API_URL,
-                params={
-                    "locale_code": locale_code,
-                    "keywords": keyword,
-                    "user_ip": str(address),
-                    "user_agent": user_agent[:500],
-                },
+                params=params,
                 auth=(api_key, ""),
                 headers={"Referer": referer},
             )
@@ -1298,12 +1725,12 @@ def _careerjet_jobs(client, keywords, errors, user_ip, user_agent, referer):
     return results
 
 
-def _adzuna_jobs(client, keywords, errors):
+def _adzuna_jobs(client, keywords, errors, location="", country_code=None):
     app_id = os.getenv("ADZUNA_APP_ID", "").strip()
     app_key = os.getenv("ADZUNA_APP_KEY", "").strip()
     if not app_id or not app_key:
         return []
-    country = os.getenv("ADZUNA_COUNTRY", "us").strip().lower()
+    country = (country_code or os.getenv("ADZUNA_COUNTRY", "us")).strip().lower()
     if not re.fullmatch(r"[a-z]{2}", country):
         errors.append("Adzuna country code must be a two-letter code.")
         return []
@@ -1312,15 +1739,20 @@ def _adzuna_jobs(client, keywords, errors):
     endpoint = f"{ADZUNA_API_URL}/{country}/search/1"
     for keyword in keywords[:MAX_ADZUNA_QUERIES]:
         try:
-            response = _request_with_retry(client, "GET",
+            params = {
+                "app_id": app_id,
+                "app_key": app_key,
+                "results_per_page": ADZUNA_RESULTS_PER_PAGE,
+                "what": keyword,
+                "content-type": "application/json",
+            }
+            if location:
+                params["where"] = location
+            response = _request_with_retry(
+                client,
+                "GET",
                 endpoint,
-                params={
-                    "app_id": app_id,
-                    "app_key": app_key,
-                    "results_per_page": ADZUNA_RESULTS_PER_PAGE,
-                    "what": keyword,
-                    "content-type": "application/json",
-                },
+                params=params,
             )
             response.raise_for_status()
             payload = response.json()
@@ -1687,12 +2119,23 @@ def scrape_public_jobs(
     keywords: str,
     board_urls: list[str] | None = None,
     *,
+    location: str = "",
+    country_code: str | None = None,
+    workplace_type: str = "any",
+    posted_within_days: int = 1,
     user_ip: str | None = None,
     user_agent: str = "",
     referer: str = "",
     include_older: bool = False,
     return_successful_sources: bool = False,
 ):
+    if not 1 <= posted_within_days <= 30:
+        raise ValueError("Posting date window must be between 1 and 30 days.")
+    if workplace_type not in {"any", "remote", "hybrid", "onsite"}:
+        raise ValueError("Workplace type must be any, remote, hybrid, or onsite.")
+    if country_code is not None and not re.fullmatch(r"[A-Za-z]{2}", country_code):
+        raise ValueError("Adzuna country code must be a two-letter code.")
+    location = location.strip()
     search_terms = [_normalized(term) for term in keywords.split(",") if _normalized(term)]
     requested_board_urls = [url.strip() for url in (board_urls or []) if url.strip()]
     if len(requested_board_urls) > MAX_ATS_BOARDS:
@@ -1718,13 +2161,13 @@ def scrape_public_jobs(
         if search_terms:
             keyword_sources = [
                 ("Jooble", bool(os.getenv("JOOBLE_API_KEY", "").strip()),
-                 lambda: _jooble_jobs(client, search_terms, errors)),
+                 lambda: _jooble_jobs(client, search_terms, errors, location)),
                 ("Careerjet", bool(os.getenv("CAREERJET_API_KEY", "").strip()),
                  lambda: _careerjet_jobs(
-                     client, search_terms, errors, user_ip, user_agent, referer
+                     client, search_terms, errors, user_ip, user_agent, referer, location
                  )),
                 ("Adzuna", bool(os.getenv("ADZUNA_APP_ID", "").strip() and os.getenv("ADZUNA_APP_KEY", "").strip()),
-                 lambda: _adzuna_jobs(client, search_terms, errors)),
+                 lambda: _adzuna_jobs(client, search_terms, errors, location, country_code)),
                 ("Remotive", True, lambda: _remotive_jobs(client, search_terms, errors)),
                 ("RemoteOK", True, lambda: _remoteok_jobs(client, search_terms, errors)),
                 ("Arbeitnow", True, lambda: _arbeitnow_jobs(client, search_terms, errors)),
@@ -1752,7 +2195,15 @@ def scrape_public_jobs(
     for job in unique_jobs:
         if not _is_full_stack_role(job.get("title", ""), job.get("description", "")):
             continue
-        if not include_older and not _is_posted_within_last_24_hours(job.get("posted_at"), current_time):
+        if location and not _matches_job_location(location, job, country_code):
+            continue
+        if not _matches_workplace_type(job, workplace_type):
+            continue
+        if not include_older and not _is_posted_within_days(
+            job.get("posted_at"),
+            posted_within_days,
+            current_time,
+        ):
             continue
         recent_jobs.append(job)
     if errors:

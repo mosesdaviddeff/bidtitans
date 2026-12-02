@@ -17,6 +17,10 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: ALLOW_DEV_RESET_LINK
+        value: "false"
       - key: UPLOAD_DIR
         value: /tmp/bidtitans-uploads
       - key: JOB_REFRESH_INTERVAL_MINUTES

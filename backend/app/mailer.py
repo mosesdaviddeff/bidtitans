@@ -1,6 +1,7 @@
 import logging
 import os
 import smtplib
+from html import escape
 from email.message import EmailMessage
 
 logger = logging.getLogger("mailer")
@@ -12,7 +13,11 @@ def send_password_reset_email(to_email: str, recipient_name: str, reset_link: st
     If SMTP_HOST is not configured, logs the reset link for development convenience.
     """
     smtp_host = os.getenv("SMTP_HOST", "").strip()
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    try:
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError:
+        logger.error("SMTP_PORT must be an integer.")
+        return False
     smtp_user = os.getenv("SMTP_USER", "").strip()
     smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
     smtp_from = os.getenv("SMTP_FROM", smtp_user or "BidTitans <noreply@bidtitans.com>").strip()
@@ -46,7 +51,8 @@ def send_password_reset_email(to_email: str, recipient_name: str, reset_link: st
         f"Best regards,\nThe BidTitans Team"
     )
 
-    # HTML version
+    safe_name = escape(recipient_name)
+    safe_reset_link = escape(reset_link, quote=True)
     msg.add_alternative(
         f"""\
 <!DOCTYPE html>
@@ -58,15 +64,15 @@ def send_password_reset_email(to_email: str, recipient_name: str, reset_link: st
     </div>
     <h2 style="color: #111827; margin: 0 0 12px; font-size: 22px;">Reset your password</h2>
     <p style="color: #4B5565; line-height: 1.6; margin: 0 0 24px; font-size: 15px;">
-      Hello <strong>{recipient_name}</strong>,<br>
+      Hello <strong>{safe_name}</strong>,<br>
       We received a request to reset the password for your BidTitans account. Click the button below to choose a new password.
     </p>
     <div style="text-align: center; margin: 30px 0;">
-      <a href="{reset_link}" style="background-color: #111827; color: #ffffff; text-decoration: none; padding: 14px 28px; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;">Reset Password</a>
+      <a href="{safe_reset_link}" style="background-color: #111827; color: #ffffff; text-decoration: none; padding: 14px 28px; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;">Reset Password</a>
     </div>
     <p style="color: #6B7280; font-size: 13px; line-height: 1.5; margin: 24px 0 0;">
       Or copy and paste this URL into your browser:<br>
-      <a href="{reset_link}" style="color: #2F5BEA; word-break: break-all;">{reset_link}</a>
+      <a href="{safe_reset_link}" style="color: #2F5BEA; word-break: break-all;">{safe_reset_link}</a>
     </p>
     <hr style="border: none; border-top: 1px solid #E3E6EC; margin: 28px 0;">
     <p style="color: #9CA3AF; font-size: 12px; margin: 0;">
@@ -90,4 +96,58 @@ def send_password_reset_email(to_email: str, recipient_name: str, reset_link: st
     except Exception as exc:
         logger.error("Failed to send password reset email via SMTP: %s", exc)
         print(f"Error sending email via SMTP: {exc}")
+        return False
+
+
+def send_admin_invitation_email(to_email: str, recipient_name: str, invitation_link: str) -> bool:
+    smtp_host = os.getenv("SMTP_HOST", "").strip()
+    if not smtp_host:
+        logger.warning("SMTP_HOST not set; admin invitation email was not sent to %s.", to_email)
+        return False
+
+    try:
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError:
+        logger.error("SMTP_PORT must be an integer.")
+        return False
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
+    smtp_from = os.getenv("SMTP_FROM", smtp_user or "BidTitans <noreply@bidtitans.com>").strip()
+    smtp_tls = os.getenv("SMTP_TLS", "true").lower() in ("true", "1", "yes")
+    safe_name = escape(recipient_name)
+    safe_link = escape(invitation_link, quote=True)
+
+    msg = EmailMessage()
+    msg["Subject"] = "Your BidTitans administrator invitation"
+    msg["From"] = smtp_from
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hello {recipient_name},\n\n"
+        "An administrator invited you to join the BidTitans workspace.\n"
+        f"Create your account using this one-time link:\n{invitation_link}\n\n"
+        "This link expires in seven days and can only be used once.\n"
+        "If you were not expecting this invitation, you can ignore this email.\n"
+    )
+    msg.add_alternative(
+        f"""\
+<!DOCTYPE html>
+<html><body style="font-family:Arial,sans-serif;color:#10172a">
+  <h2>Join BidTitans as an administrator</h2>
+  <p>Hello {safe_name}, an administrator invited you to join the workspace.</p>
+  <p><a href="{safe_link}">Create your administrator account</a></p>
+  <p>This one-time link expires in seven days. If you were not expecting it, ignore this email.</p>
+</body></html>
+""",
+        subtype="html",
+    )
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            if smtp_tls:
+                server.starttls()
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+    except (OSError, smtplib.SMTPException) as exc:
+        logger.error("Failed to send admin invitation email via SMTP: %s", exc)
         return False

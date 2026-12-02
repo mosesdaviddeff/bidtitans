@@ -8,12 +8,14 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+import httpx
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -22,9 +24,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .database import Base, SessionLocal, engine
-from .mailer import send_password_reset_email
-from .models import BidderInvitation, Job, User
-from .scraper import SCRAPED_JOB_SOURCES, scrape_public_jobs
+from .mailer import send_admin_invitation_email, send_password_reset_email
+from .models import AdminAccessRequest, AdminInvitation, BidderInvitation, Job, User
+from .scraper import (
+    MAX_MANUAL_JOB_URLS,
+    SCRAPED_JOB_SOURCES,
+    scrape_manual_job_links,
+    scrape_public_jobs,
+)
 from .security import (
     create_reset_token,
     create_token,
@@ -60,6 +67,25 @@ class Signup(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+
+
+class AdminAccessRequestCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: EmailStr
+
+
+class AdminInvitationCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: EmailStr
+
+
+class AdminInvitationAccept(BaseModel):
+    token: str = Field(min_length=20, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class GoogleLogin(BaseModel):
+    credential: str = Field(min_length=20, max_length=8192)
 
 
 class BidderInvitationCreate(BaseModel):
@@ -138,7 +164,15 @@ class BidderCreate(BaseModel):
 
 class ScrapeRequest(BaseModel):
     keywords: str = Field(default="", max_length=300)
+    location: str = Field(default="", max_length=200)
+    countryCode: str | None = Field(default=None, min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$")
+    workplaceType: Literal["any", "remote", "hybrid", "onsite"] = "any"
+    postedWithinDays: int = Field(default=1, ge=1, le=30)
     boardUrls: list[str] = Field(default_factory=list, max_length=20)
+
+
+class ManualJobLinksRequest(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=MAX_MANUAL_JOB_URLS)
 
 
 def _update_jaabz_application_urls(db: Session, results: list[dict]) -> bool:
@@ -359,6 +393,65 @@ def _invitation_token(invitation_id: str) -> str:
     return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
+def _admin_invitation_token(invitation_id: str) -> str:
+    secret = os.getenv("JWT_SECRET", "")
+    if len(secret) < 32:
+        raise RuntimeError("JWT_SECRET must be set to at least 32 characters.")
+    message = f"admin-invitation:{invitation_id}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def _find_valid_admin_invitation(db: Session, token: str, lock: bool = False) -> AdminInvitation:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    query = select(AdminInvitation).where(AdminInvitation.token_hash == token_hash)
+    if lock:
+        query = query.with_for_update()
+    invitation = db.scalar(query)
+    if invitation is None or invitation.accepted_at or invitation.revoked_at:
+        raise HTTPException(status_code=400, detail="This administrator invitation is invalid or has already been used.")
+    if _as_utc(invitation.expires_at) <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="This administrator invitation has expired. Ask the administrator for a new link.")
+    return invitation
+
+
+def _create_admin_invitation(
+    db: Session,
+    admin: User,
+    name: str,
+    email: str,
+) -> tuple[AdminInvitation, str]:
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Name cannot be blank.")
+    email = email.strip().lower()
+    if db.scalar(select(User.id).where(func.lower(User.email) == email)):
+        raise HTTPException(status_code=409, detail="An account with that email already exists.")
+
+    now = datetime.now(timezone.utc)
+    for previous in db.scalars(
+        select(AdminInvitation).where(
+            func.lower(AdminInvitation.email) == email,
+            AdminInvitation.accepted_at.is_(None),
+            AdminInvitation.revoked_at.is_(None),
+        )
+    ).all():
+        previous.revoked_at = now
+
+    invitation_id = str(uuid.uuid4())
+    token = _admin_invitation_token(invitation_id)
+    invitation = AdminInvitation(
+        id=invitation_id,
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        created_by=admin.id,
+        name=name,
+        email=email,
+        created_at=now,
+        expires_at=now + timedelta(days=INVITATION_TTL_DAYS),
+    )
+    db.add(invitation)
+    return invitation, token
+
+
 @app.on_event("startup")
 def initialize_database():
     if len(os.getenv("JWT_SECRET", "")) < 32:
@@ -367,7 +460,12 @@ def initialize_database():
     with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
             conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_data JSONB DEFAULT '{}'::jsonb;")
+            conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255);")
+            conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL;")
             conn.exec_driver_sql("ALTER TABLE bidder_invitations ADD COLUMN IF NOT EXISTS password_hash VARCHAR(256);")
+            conn.exec_driver_sql("ALTER TABLE admin_access_requests ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending';")
+            conn.exec_driver_sql("ALTER TABLE admin_access_requests ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;")
+            conn.exec_driver_sql("ALTER TABLE admin_access_requests ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(36);")
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();")
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS posted_at TIMESTAMPTZ;")
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS external_id VARCHAR(500) NOT NULL DEFAULT '';")
@@ -381,6 +479,14 @@ def initialize_database():
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS proof_notes TEXT;")
             conn.exec_driver_sql("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS resume_downloaded_at TIMESTAMPTZ;")
         elif conn.dialect.name == "sqlite":
+            user_columns = {
+                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(users)").all()
+            }
+            if "google_sub" not in user_columns:
+                conn.exec_driver_sql("ALTER TABLE users ADD COLUMN google_sub VARCHAR(255)")
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL"
+            )
             columns = {
                 row[1] for row in conn.exec_driver_sql("PRAGMA table_info(jobs)").all()
             }
@@ -402,6 +508,17 @@ def initialize_database():
                 conn.exec_driver_sql(
                     "ALTER TABLE bidder_invitations ADD COLUMN password_hash VARCHAR(256)"
                 )
+            request_columns = {
+                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(admin_access_requests)").all()
+            }
+            request_additions = {
+                "status": "VARCHAR(20) DEFAULT 'pending'",
+                "reviewed_at": "DATETIME",
+                "reviewed_by": "VARCHAR(36)",
+            }
+            for name, definition in request_additions.items():
+                if name not in request_columns:
+                    conn.exec_driver_sql(f"ALTER TABLE admin_access_requests ADD COLUMN {name} {definition}")
     with SessionLocal() as db:
         if db.scalar(select(func.count()).select_from(Job)) == 0:
             db.add_all([
@@ -498,6 +615,168 @@ def signup(body: Signup, db: Session = Depends(get_db)):
     return {"token": create_token(user.id), "user": public_user(user)}
 
 
+@app.post("/api/auth/admin-access-requests", status_code=202)
+def request_admin_access(body: AdminAccessRequestCreate, db: Session = Depends(get_db)):
+    name = body.name.strip()
+    email = str(body.email).strip().lower()
+    if not name:
+        raise HTTPException(status_code=422, detail="Name cannot be blank.")
+    existing_user = db.scalar(select(User.id).where(func.lower(User.email) == email))
+    existing_request = db.scalar(
+        select(AdminAccessRequest).where(
+            func.lower(AdminAccessRequest.email) == email,
+            AdminAccessRequest.status == "pending",
+        )
+    )
+    if not existing_user and not existing_request:
+        db.add(AdminAccessRequest(
+            id=str(uuid.uuid4()),
+            name=name,
+            email=email,
+            status="pending",
+            created_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+    return {"message": "If eligible, your request is pending administrator approval."}
+
+
+@app.get("/api/admin-access-requests")
+def list_admin_access_requests(_: User = Depends(admin_user), db: Session = Depends(get_db)):
+    requests = db.scalars(
+        select(AdminAccessRequest)
+        .where(AdminAccessRequest.status == "pending")
+        .order_by(AdminAccessRequest.created_at.asc())
+    ).all()
+    return [{
+        "id": item.id,
+        "name": item.name,
+        "email": item.email,
+        "createdAt": _as_utc(item.created_at).isoformat(),
+    } for item in requests]
+
+
+@app.post("/api/admin-access-requests/{request_id}/approve", status_code=201)
+def approve_admin_access_request(
+    request_id: str,
+    admin: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    access_request = db.get(AdminAccessRequest, request_id, with_for_update=True)
+    if access_request is None or access_request.status != "pending":
+        raise HTTPException(status_code=404, detail="Pending administrator access request not found.")
+    if db.scalar(select(User.id).where(func.lower(User.email) == access_request.email.lower())):
+        access_request.status = "rejected"
+        access_request.reviewed_by = admin.id
+        access_request.reviewed_at = datetime.now(timezone.utc)
+        db.commit()
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    invitation, token = _create_admin_invitation(
+        db,
+        admin,
+        access_request.name,
+        access_request.email,
+    )
+    access_request.status = "approved"
+    access_request.reviewed_by = admin.id
+    access_request.reviewed_at = datetime.now(timezone.utc)
+    db.commit()
+    invitation_link = (
+        f"{os.getenv('FRONTEND_URL', 'http://localhost:5173').rstrip('/')}"
+        f"/accept-admin-invitation?token={token}"
+    )
+    email_sent = send_admin_invitation_email(
+        invitation.email,
+        invitation.name,
+        invitation_link,
+    )
+    return {
+        "id": invitation.id,
+        "name": invitation.name,
+        "email": invitation.email,
+        "token": token,
+        "expiresAt": _as_utc(invitation.expires_at).isoformat(),
+        "emailSent": email_sent,
+    }
+
+
+@app.post("/api/admin-access-requests/{request_id}/reject", status_code=204)
+def reject_admin_access_request(
+    request_id: str,
+    admin: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    access_request = db.get(AdminAccessRequest, request_id, with_for_update=True)
+    if access_request is None or access_request.status != "pending":
+        raise HTTPException(status_code=404, detail="Pending administrator access request not found.")
+    access_request.status = "rejected"
+    access_request.reviewed_by = admin.id
+    access_request.reviewed_at = datetime.now(timezone.utc)
+    db.commit()
+
+
+@app.get("/api/admin-invitations")
+def list_admin_invitations(_: User = Depends(admin_user), db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    invitations = db.scalars(
+        select(AdminInvitation)
+        .where(
+            AdminInvitation.accepted_at.is_(None),
+            AdminInvitation.revoked_at.is_(None),
+        )
+        .order_by(AdminInvitation.created_at.desc())
+    ).all()
+    result = []
+    for invitation in invitations:
+        token = _admin_invitation_token(invitation.id)
+        valid_token = hmac.compare_digest(
+            hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            invitation.token_hash,
+        )
+        expired = _as_utc(invitation.expires_at) <= _as_utc(now)
+        result.append({
+            "id": invitation.id,
+            "name": invitation.name,
+            "email": invitation.email,
+            "expiresAt": _as_utc(invitation.expires_at).isoformat(),
+            "expired": expired,
+            "token": token if valid_token and not expired else None,
+        })
+    return result
+
+
+@app.post("/api/admin-invitations", status_code=201)
+def create_admin_invitation(
+    body: AdminInvitationCreate,
+    admin: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    invitation, token = _create_admin_invitation(
+        db,
+        admin,
+        body.name,
+        str(body.email),
+    )
+    db.commit()
+    invitation_link = (
+        f"{os.getenv('FRONTEND_URL', 'http://localhost:5173').rstrip('/')}"
+        f"/accept-admin-invitation?token={token}"
+    )
+    email_sent = send_admin_invitation_email(
+        invitation.email,
+        invitation.name,
+        invitation_link,
+    )
+    return {
+        "id": invitation.id,
+        "name": invitation.name,
+        "email": invitation.email,
+        "token": token,
+        "expiresAt": _as_utc(invitation.expires_at).isoformat(),
+        "emailSent": email_sent,
+    }
+
+
 @app.get("/api/auth/bidder-invitation")
 def bidder_invitation_details(token: str, db: Session = Depends(get_db)):
     invitation = _find_valid_invitation(db, token)
@@ -543,11 +822,92 @@ def accept_bidder_invitation(body: BidderInvitationAccept, db: Session = Depends
     return {"token": create_token(user.id), "user": authenticated_user(user, db)}
 
 
+@app.get("/api/auth/admin-invitation")
+def admin_invitation_details(token: str, db: Session = Depends(get_db)):
+    invitation = _find_valid_admin_invitation(db, token)
+    return {
+        "name": invitation.name,
+        "email": invitation.email,
+        "expiresAt": _as_utc(invitation.expires_at).isoformat(),
+    }
+
+
+@app.post("/api/auth/accept-admin-invitation")
+def accept_admin_invitation(body: AdminInvitationAccept, db: Session = Depends(get_db)):
+    invitation = _find_valid_admin_invitation(db, body.token, lock=True)
+    if db.scalar(select(User.id).where(func.lower(User.email) == invitation.email.lower())):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    user = User(
+        id=str(uuid.uuid4()),
+        name=invitation.name,
+        email=invitation.email,
+        password_hash=hash_password(body.password),
+        role="admin",
+    )
+    invitation.accepted_at = datetime.now(timezone.utc)
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This invitation could not be accepted because the account already exists.") from error
+    db.refresh(user)
+    return {"token": create_token(user.id), "user": authenticated_user(user, db)}
+
+
 @app.post("/api/auth/login")
 def login(body: Login, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(func.lower(User.email) == str(body.email).lower()))
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    return {"token": create_token(user.id), "user": authenticated_user(user, db)}
+
+
+@app.post("/api/auth/google")
+def google_login(body: GoogleLogin, db: Session = Depends(get_db)):
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Google Sign-In is not configured.")
+    try:
+        response = httpx.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": body.credential},
+            timeout=10,
+        )
+        response.raise_for_status()
+        claims = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        logger.info("Google credential verification failed: %s", error)
+        raise HTTPException(status_code=401, detail="Google sign-in could not be verified.") from error
+    if not isinstance(claims, dict):
+        raise HTTPException(status_code=401, detail="Google sign-in could not be verified.")
+    try:
+        expires_at = int(claims.get("exp", "0"))
+    except (TypeError, ValueError):
+        expires_at = 0
+    if (
+        claims.get("aud") != client_id
+        or claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}
+        or str(claims.get("email_verified", "")).lower() != "true"
+        or expires_at <= int(datetime.now(timezone.utc).timestamp())
+        or not claims.get("email")
+        or not claims.get("sub")
+    ):
+        raise HTTPException(status_code=401, detail="Google sign-in could not be verified.")
+
+    user = db.scalar(
+        select(User).where(func.lower(User.email) == str(claims["email"]).lower())
+    )
+    if user is None or user.role != "admin":
+        raise HTTPException(status_code=403, detail="Google sign-in is available only for invited administrators.")
+    linked_user = db.scalar(select(User).where(User.google_sub == str(claims["sub"])))
+    if (user.google_sub and user.google_sub != str(claims["sub"])) or (
+        linked_user is not None and linked_user.id != user.id
+    ):
+        raise HTTPException(status_code=403, detail="This Google account is linked to a different administrator.")
+    if user.google_sub is None:
+        user.google_sub = str(claims["sub"])
+        db.commit()
     return {"token": create_token(user.id), "user": authenticated_user(user, db)}
 
 
@@ -566,6 +926,14 @@ def change_password(body: PasswordChange, user: User = Depends(current_user), db
 
 @app.post("/api/auth/forgot-password")
 def forgot_password(body: ForgotPassword, db: Session = Depends(get_db)):
+    if (
+        not os.getenv("SMTP_HOST", "").strip()
+        and os.getenv("ALLOW_DEV_RESET_LINK", "false").strip().lower() not in {"true", "1", "yes"}
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Password recovery email is not configured for this deployment.",
+        )
     email_str = str(body.email).lower().strip()
     user = db.scalar(select(User).where(func.lower(User.email) == email_str))
     
@@ -580,7 +948,12 @@ def forgot_password(body: ForgotPassword, db: Session = Depends(get_db)):
         reset_token = create_reset_token(user.id, minutes=30)
         frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
         reset_link = f"{frontend_url}/reset-password?token={reset_token}"
-        send_password_reset_email(user.email, user.name, reset_link)
+        email_sent = send_password_reset_email(user.email, user.name, reset_link)
+        if os.getenv("SMTP_HOST") and not email_sent:
+            raise HTTPException(
+                status_code=503,
+                detail="Could not send the recovery email. Check the email service configuration and try again.",
+            )
         if not os.getenv("SMTP_HOST"):
             dev_link = reset_link
 
@@ -1010,6 +1383,7 @@ def scrape(
     db: Session = Depends(get_db),
 ):
     keywords = body.keywords.strip()
+    location = body.location.strip()
     board_urls = [url.strip() for url in body.boardUrls if url.strip()]
     if not keywords and not board_urls:
         raise HTTPException(status_code=422, detail="Enter search keywords or at least one ATS board URL.")
@@ -1017,6 +1391,10 @@ def scrape(
         results = scrape_public_jobs(
             keywords,
             board_urls,
+            location=location,
+            country_code=body.countryCode,
+            workplace_type=body.workplaceType,
+            posted_within_days=body.postedWithinDays,
             user_ip=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent", ""),
             referer=request.headers.get("referer", ""),
@@ -1028,13 +1406,29 @@ def scrape(
     if not results:
         raise HTTPException(
             status_code=502,
-            detail="No matching public listings posted in the last 24 hours were found. Listings without a verifiable posting date are excluded. Check source access messages or try different keywords.",
+            detail=f"No matching public listings posted in the selected {body.postedWithinDays}-day window were found. Listings without a verifiable posting date are excluded. Check the filters, source access messages, or try different keywords.",
         )
     _update_jaabz_application_urls(db, results)
     jobs = _upsert_scraped_jobs(db, results)
     if not jobs:
         raise HTTPException(status_code=409, detail="No new job listings were found.")
     return [public_job(job) for job in jobs]
+
+
+@app.post("/api/admin/manual-job-links")
+def import_manual_job_links(
+    body: ManualJobLinksRequest,
+    _: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    results, failures, stopped = scrape_manual_job_links(body.urls)
+    added, duplicates = _upsert_manual_job_links(db, results)
+    return {
+        "added": [public_job(job) for job in added],
+        "duplicates": [public_job(job) for job in duplicates],
+        "failed": failures,
+        "stopped": stopped,
+    }
 
 
 def _insert_scraped_jobs(db: Session, results: list[dict]) -> list[Job]:
@@ -1093,6 +1487,44 @@ def _apply_url_key(url: str) -> str:
         urlencode(sorted(query)),
         "",
     ))
+
+
+def _upsert_manual_job_links(db: Session, results: list[dict]) -> tuple[list[Job], list[Job]]:
+    now = datetime.now(timezone.utc)
+    existing_jobs = db.scalars(select(Job)).all()
+    by_url = {_apply_url_key(job.url): job for job in existing_jobs}
+    seen_urls = set()
+    added = []
+    duplicates = []
+    persisted_fields = (
+        "external_id",
+        "title",
+        "company",
+        "location",
+        "remote",
+        "description",
+        "salary",
+        "skills",
+        "source",
+        "url",
+        "posted_at",
+    )
+    for result in results:
+        key = _apply_url_key(result["url"])
+        if key in seen_urls or key in by_url:
+            existing = by_url.get(key)
+            if existing is not None:
+                duplicates.append(existing)
+            continue
+        seen_urls.add(key)
+        values = {field: result[field] for field in persisted_fields if field in result}
+        job = Job(**values, last_seen_at=now, listing_status="active")
+        db.add(job)
+        db.flush()
+        by_url[key] = job
+        added.append(job)
+    db.commit()
+    return added, duplicates
 
 
 def _job_name_key(company: str, title: str) -> tuple[str, str]:

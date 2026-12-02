@@ -5,6 +5,7 @@ import { api } from "./api.js";
 import { buildTailoredResumeData } from "./resumeData.js";
 import { generateDocxResume } from "./resumeDocx.js";
 import { ProfileWizard } from "./ProfileWizard.jsx";
+import { GoogleSignInButton } from "./adminAuth.jsx";
 
 const STATUS = { not_applied: ["Not applied", "n"], applied: ["Applied", "g"], cannot_apply: ["Cannot apply", "r"] };
 
@@ -69,7 +70,7 @@ function LoginShowcase() {
   );
 }
 
-function LoginLayout({ children }) {
+export function LoginLayout({ children }) {
   return (
     <main className="login-page">
       <LoginShowcase />
@@ -243,6 +244,7 @@ export function Login() {
         )}
       </form>
 
+      {mode === "signin" && <GoogleSignInButton />}
       {mode === "signin" && adminSetupAvailable && (
         <Link className="login-setup-link" to="/setup-admin">First time here? Set up the first administrator</Link>
       )}
@@ -301,7 +303,8 @@ export function AdminSetup() {
       {statusError && <div role="alert" className="login-alert login-alert-error">{statusError}</div>}
       {available === false && !statusError && (
         <div className="grid" style={{ gap: 16 }}>
-          <div role="status" className="login-alert">Administrator setup is already complete. Ask an existing administrator to invite you.</div>
+          <div role="status" className="login-alert">Administrator setup is already complete. Request access or ask an existing administrator for an invitation.</div>
+          <Link className="login-setup-link" to="/request-admin-access">New admin? Request access</Link>
           <Link className="login-back" to="/login">Back to sign in</Link>
         </div>
       )}
@@ -1400,6 +1403,10 @@ const allocCols = { gridTemplateColumns: "32px 2.2fr 1fr 1fr 1.6fr" };
 export function Allocate() {
   const { jobs, bidders, allocate, runScrape, getJobsPerDay } = useApp();
   const [kw, setKw] = useState("full stack, fullstack, software engineer, web developer");
+  const [location, setLocation] = useState("");
+  const [countryCode, setCountryCode] = useState("");
+  const [workplaceType, setWorkplaceType] = useState("any");
+  const [postedWithinDays, setPostedWithinDays] = useState("1");
   const [boardUrlsText, setBoardUrlsText] = useState("");
   const [picked, setPicked] = useState([]);
   const [target, setTarget] = useState("");
@@ -1444,7 +1451,13 @@ export function Allocate() {
   const handleScrape = async () => {
     setScraping(true);
     try {
-      await runScrape(kw, boardUrlsText.split(/\r?\n/).map((url) => url.trim()).filter(Boolean));
+      await runScrape({
+        keywords: kw,
+        location,
+        countryCode: countryCode.trim() ? countryCode.trim().toLowerCase() : undefined,
+        workplaceType,
+        postedWithinDays: Number(postedWithinDays),
+      }, boardUrlsText.split(/\r?\n/).map((url) => url.trim()).filter(Boolean));
     } finally {
       setScraping(false);
     }
@@ -1462,7 +1475,7 @@ export function Allocate() {
     <>
       <h1>Scrape and allocate</h1>
       <div className="mut" style={{ marginTop: 4 }}>
-        Only full-stack listings with a verifiable posting date within the last 24 hours are imported here. Search includes public APIs and feeds for Adzuna, Jooble, Remotive, RemoteOK, Arbeitnow, Himalayas, and We Work Remotely RSS. Company board slugs can be added in backend/config/job_boards.json. For one-off ATS coverage, enter public board URLs for Greenhouse, Lever, Workable, Recruitee, Ashby, SmartRecruiters, Workday, Jobvite, or iCIMS. Requests use bounded retries and respect robots.txt where applicable.
+        Only full-stack listings with a verifiable posting date inside the selected window are imported. Search includes public APIs and feeds for Adzuna, Jooble, Remotive, RemoteOK, Arbeitnow, Himalayas, and We Work Remotely RSS. Location is sent to supported providers and matched against returned job locations; work-arrangement filters include only listings explicitly labeled remote, hybrid, or on-site. Company board slugs can be added in backend/config/job_boards.json. For one-off ATS coverage, enter public board URLs for Greenhouse, Lever, Workable, Recruitee, Ashby, SmartRecruiters, Workday, Jobvite, or iCIMS. Requests use bounded retries and respect robots.txt where applicable.
       </div>
 
       <div className="card grid" style={{ padding: 16, marginBottom: 16, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16 }}>
@@ -1476,13 +1489,37 @@ export function Allocate() {
         </div>
         <label className="mut">Filter scraped jobs by date<input className="in" type="date" value={dateFilter} onChange={(e) => setDateFilter(e.target.value)} style={{ minHeight: 36, height: 36, width: 200 }} /></label>
       </div>
-      <div className="card grid" style={{ padding: 20, margin: "16px 0", gridTemplateColumns: "1fr auto", alignItems: "end" }}>
-        <label className="mut">Keywords<input className="in" value={kw} onChange={(e) => setKw(e.target.value)} /></label>
-        <div style={{ display: "flex", gap: 8, alignItems: "end" }}>
+      <div className="card grid scrape-form" style={{ padding: 20, margin: "16px 0" }}>
+        <div className="scrape-filter-grid">
+          <label className="mut">Job title or keywords<input className="in" value={kw} onChange={(e) => setKw(e.target.value)} placeholder="full stack, software engineer" /></label>
+          <label className="mut">Location<input className="in" value={location} onChange={(e) => setLocation(e.target.value)} placeholder="City, region, or country" /></label>
+          <label className="mut">Work arrangement
+            <select className="in" value={workplaceType} onChange={(e) => setWorkplaceType(e.target.value)}>
+              <option value="any">Any arrangement</option>
+              <option value="remote">Remote</option>
+              <option value="hybrid">Hybrid</option>
+              <option value="onsite">On-site / field</option>
+            </select>
+          </label>
+          <label className="mut">Date posted
+            <select className="in" value={postedWithinDays} onChange={(e) => setPostedWithinDays(e.target.value)}>
+              <option value="1">Past 24 hours</option>
+              <option value="7">Past 7 days</option>
+              <option value="30">Past 30 days</option>
+            </select>
+          </label>
+        </div>
+        <div className="scrape-action-row">
+          <label className="mut scrape-country-field">Adzuna country code (optional)
+            <input className="in" value={countryCode} onChange={(e) => setCountryCode(e.target.value.replace(/[^a-z]/gi, "").slice(0, 2))} placeholder="e.g. ca, gb, au" aria-describedby="adzuna-country-help" />
+            <span className="mut" id="adzuna-country-help" style={{ fontSize: 11 }}>Two-letter code; blank uses the backend default.</span>
+          </label>
+          <div className="scrape-buttons">
           <button className="btn dark" disabled={scraping} onClick={handleScrape}>
             {scraping ? "Scraping..." : "Run scrape"}
           </button>
           <button className="btn" onClick={setFullstackKeywords}>Fullstack roles</button>
+          </div>
         </div>
         <label className="mut" style={{ gridColumn: "1 / -1" }}>
           Optional employer ATS board URLs (up to 20, one per line)
@@ -1519,6 +1556,95 @@ export function Allocate() {
           <select className="in" style={{ width: 220 }} aria-label="Bidder" value={target} onChange={(e) => setTarget(e.target.value)}>{bidders.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</select>
           <button className="btn dark" disabled={!picked.length || !target} onClick={async () => { await allocate(picked, target); setPicked([]); }}>Allocate selected jobs</button>
         </div>}
+    </>
+  );
+}
+
+export function ManualJobLinks() {
+  const { addManualJobLinks } = useApp();
+  const [linksText, setLinksText] = useState("");
+  const [result, setResult] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const links = [...new Set(linksText.split(/\r?\n/).map((url) => url.trim()).filter(Boolean))];
+  const tooManyLinks = links.length > 50;
+
+  const handleImport = async () => {
+    setSubmitting(true);
+    setResult(null);
+    try {
+      const imported = await addManualJobLinks(links);
+      if (imported) setResult(imported);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <>
+      <h1>Add job links</h1>
+      <p className="mut">
+        Paste up to 50 public HTTPS job-page links, one per line. Pages must allow access in robots.txt
+        and expose readable job details (JobPosting JSON-LD, SmartRecruiters metadata, or public Greenhouse job-board data).
+        Links that cannot be read will be reported; HTTP 403 or 429 stops the remaining batch.
+      </p>
+      <div className="card grid" style={{ padding: 20, margin: "16px 0" }}>
+        <label className="mut">
+          Job links ({links.length}/50)
+          <textarea
+            className="in"
+            style={{ minHeight: 220, padding: 10 }}
+            value={linksText}
+            onChange={(event) => setLinksText(event.target.value)}
+            placeholder={"https://careers.example.com/jobs/123\nhttps://jobs.example.com/role/456"}
+            aria-describedby="manual-job-link-help"
+          />
+        </label>
+        <div className="mut" id="manual-job-link-help">
+          Imported jobs appear in Scrape and allocate with source “Manual” and can be assigned like other jobs.
+          Duplicate links already in the system are not added again.
+        </div>
+        {tooManyLinks && <div role="alert" className="b r">The limit is 50 links per import.</div>}
+        <div>
+          <button
+            className="btn dark"
+            disabled={!links.length || tooManyLinks || submitting}
+            onClick={handleImport}
+          >
+            {submitting ? "Importing links..." : "Import job links"}
+          </button>
+        </div>
+      </div>
+      {result && (
+        <section className="card" style={{ padding: 16 }} aria-live="polite">
+          <h2>Import results</h2>
+          <p className="mut">
+            Added {result.added.length}; already in the job list {result.duplicates.length}; unable to import {result.failed.length}.
+          </p>
+          {result.stopped && <div role="alert" className="b r">{result.stopped}</div>}
+          {result.added.length > 0 && (
+            <ul>{result.added.map((job) => <li key={job.id}>{job.title} — {job.company}</li>)}</ul>
+          )}
+          {result.duplicates.length > 0 && (
+            <details>
+              <summary>View duplicate links</summary>
+              <ul>{result.duplicates.map((job) => <li key={job.id}>{job.title} — {job.company}</li>)}</ul>
+            </details>
+          )}
+          {result.failed.length > 0 && (
+            <details open>
+              <summary>View links that were not imported</summary>
+              <ul>
+                {result.failed.map((failure, index) => (
+                  <li key={`${failure.url}-${index}`}>
+                    <span>{failure.url || "Invalid link"}</span>
+                    {" — "}{failure.reason}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
     </>
   );
 }

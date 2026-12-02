@@ -1,6 +1,7 @@
 import { Routes, Route, Navigate, NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useApp } from "./store.jsx";
-import { Login, AdminSetup, AcceptBidderInvitation, ResetPassword, Jobs, Resume, Password, Allocate, Bidders, Proofs, Reports } from "./pages.jsx";
+import { Login, LoginLayout, AdminSetup, AcceptBidderInvitation, ResetPassword, Jobs, Resume, Password, Allocate, ManualJobLinks, Bidders, Proofs, Reports } from "./pages.jsx";
+import { AcceptAdminInvitation, AdminAccess, RequestAdminAccess } from "./adminAuth.jsx";
 
 function Layout() {
   const { user, logout, ready, error, clearError } = useApp();
@@ -8,7 +9,7 @@ function Layout() {
   if (!ready) return <div className="main mut">Restoring session…</div>;
   if (!user) return <Navigate to="/login" replace />;
   const links = user.role === "admin"
-    ? [["/admin", "Scrape and allocate"], ["/admin/bidders", "Bidders"], ["/admin/proofs", "Proof review"], ["/admin/reports", "Reports"]]
+    ? [["/admin", "Scrape and allocate"], ["/admin/manual-jobs", "Add job links"], ["/admin/bidders", "Bidders"], ["/admin/access", "Admin access"], ["/admin/proofs", "Proof review"], ["/admin/reports", "Reports"]]
     : [["/jobs", "Todays jobs"]];
   return (
     <div className="shell">
@@ -46,6 +47,8 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/setup-admin" element={<AdminSetup />} />
+      <Route path="/request-admin-access" element={<LoginLayout><RequestAdminAccess /></LoginLayout>} />
+      <Route path="/accept-admin-invitation" element={<LoginLayout><AcceptAdminInvitation /></LoginLayout>} />
       <Route path="/accept-bidder-invitation" element={<AcceptBidderInvitation />} />
       <Route path="/reset-password" element={<ResetPassword />} />
       <Route element={<Layout />}>
@@ -54,7 +57,9 @@ export default function App() {
         <Route path="resume/:id" element={<Resume />} />
         <Route path="password" element={<Password />} />
         <Route path="admin" element={<AdminOnly><Allocate /></AdminOnly>} />
+        <Route path="admin/manual-jobs" element={<AdminOnly><ManualJobLinks /></AdminOnly>} />
         <Route path="admin/bidders" element={<AdminOnly><Bidders /></AdminOnly>} />
+        <Route path="admin/access" element={<AdminOnly><AdminAccess /></AdminOnly>} />
         <Route path="admin/proofs" element={<AdminOnly><Proofs /></AdminOnly>} />
         <Route path="admin/reports" element={<AdminOnly><Reports /></AdminOnly>} />
       </Route>

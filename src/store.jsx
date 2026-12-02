@@ -90,6 +90,11 @@ export function Providers({ children }) {
     user, bidders, jobs, ready, error, clearError: () => setError(""),
     login: (email, password) => authenticate("/auth/login", { email, password }),
     signup: (name, email, password) => authenticate("/auth/signup", { name, email, password }),
+    googleLogin: (credential) => authenticate("/auth/google", { credential }),
+    acceptAdminInvitation: (token, password) => authenticate(
+      "/auth/accept-admin-invitation",
+      { token, password },
+    ),
     acceptBidderInvitation: (token, password) => authenticate("/auth/accept-bidder-invitation", { token, password }),
     logout: () => {
       setToken(null);
@@ -197,10 +202,25 @@ export function Providers({ children }) {
         profileData: bidderData.profileData || {},
       }),
     })),
-    runScrape: (keywords, boardUrls = []) => run(async () => {
-      const added = await api("/scrape", { method: "POST", body: JSON.stringify({ keywords, boardUrls }) });
+    runScrape: (filters, boardUrls = []) => run(async () => {
+      const added = await api("/scrape", {
+        method: "POST",
+        body: JSON.stringify({ ...filters, boardUrls }),
+      });
       const refreshedIds = new Set(added.map((job) => job.id));
       setJobs((current) => [...added, ...current.filter((job) => !refreshedIds.has(job.id))]);
+    }),
+    addManualJobLinks: (urls) => run(async () => {
+      const result = await api("/admin/manual-job-links", {
+        method: "POST",
+        body: JSON.stringify({ urls }),
+      });
+      const addedIds = new Set(result.added.map((job) => job.id));
+      setJobs((current) => [
+        ...result.added,
+        ...current.filter((job) => !addedIds.has(job.id)),
+      ]);
+      return result;
     }),
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

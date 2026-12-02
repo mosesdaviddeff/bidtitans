@@ -18,7 +18,11 @@ from app.scraper import (
     _jooble_jobs,
     _jaabz_jobs,
     _is_posted_within_last_24_hours,
+    _is_posted_within_days,
     _is_full_stack_role,
+    _matches_job_location,
+    _matches_location,
+    _matches_workplace_type,
     _lever_jobs,
     _parse_posted_at,
     _recruitee_jobs,
@@ -75,6 +79,37 @@ class ScraperTests(unittest.TestCase):
         self.assertFalse(_is_posted_within_last_24_hours(now - timedelta(hours=25), now))
         self.assertFalse(_is_posted_within_last_24_hours(None, now))
         self.assertFalse(_is_posted_within_last_24_hours(now + timedelta(minutes=1), now))
+
+    def test_posting_date_filter_supports_multiple_windows_without_unknown_dates(self):
+        now = datetime(2026, 11, 24, 20, tzinfo=timezone.utc)
+        self.assertTrue(_is_posted_within_days(now - timedelta(days=7), 7, now))
+        self.assertFalse(_is_posted_within_days(now - timedelta(days=7, seconds=1), 7, now))
+        self.assertTrue(_is_posted_within_days(now - timedelta(days=29), 30, now))
+        self.assertFalse(_is_posted_within_days(None, 30, now))
+
+    def test_location_filter_matches_all_words_in_returned_job_location(self):
+        self.assertTrue(_matches_location("Toronto, Canada", "Toronto, Canada"))
+        self.assertTrue(_matches_location("Toronto", "Toronto, Ontario"))
+        self.assertFalse(_matches_location("Toronto", "Montreal, Canada"))
+        self.assertFalse(_matches_location("Canada", "Toronto, Ontario"))
+        self.assertTrue(_matches_location("", "Anywhere"))
+        self.assertTrue(_matches_job_location(
+            "Canada",
+            {"source": "Adzuna", "location": "Toronto, Ontario"},
+            "ca",
+        ))
+        self.assertFalse(_matches_job_location(
+            "Canada",
+            {"source": "Jooble", "location": "Toronto, Ontario"},
+            "ca",
+        ))
+
+    def test_workplace_filter_uses_explicit_remote_hybrid_and_onsite_labels(self):
+        self.assertTrue(_matches_workplace_type({"remote": True}, "remote"))
+        self.assertTrue(_matches_workplace_type({"description": "Hybrid work available"}, "hybrid"))
+        self.assertTrue(_matches_workplace_type({"location": "On-site in Toronto"}, "onsite"))
+        self.assertFalse(_matches_workplace_type({"location": "Toronto"}, "onsite"))
+        self.assertTrue(_matches_workplace_type({}, "any"))
 
     def test_posting_date_parser_handles_iso_and_epoch_timestamps(self):
         expected = datetime(2026, 11, 24, 16, 20, 40, tzinfo=timezone.utc)
@@ -177,6 +212,19 @@ class ScraperTests(unittest.TestCase):
                 lambda request: self.fail("Adzuna should not be called without credentials")
             )) as client:
                 self.assertEqual(_adzuna_jobs(client, ["react"], []), [])
+
+    def test_adzuna_location_and_country_filters_are_sent_to_the_provider(self):
+        def handler(request):
+            self.assertEqual(request.url.path, "/v1/api/jobs/ca/search/1")
+            self.assertEqual(request.url.params.get("where"), "Toronto")
+            return httpx.Response(200, json={"results": []})
+
+        with patch.dict(os.environ, {
+            "ADZUNA_APP_ID": "test-app-id",
+            "ADZUNA_APP_KEY": "test-app-key",
+        }):
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                self.assertEqual(_adzuna_jobs(client, ["react"], [], "Toronto", "ca"), [])
 
     def test_careerjet_jobs_use_required_user_context_and_filter_results(self):
         response_jobs = [
@@ -303,6 +351,19 @@ class ScraperTests(unittest.TestCase):
                 lambda request: self.fail("Jooble should not be called without a key")
             )) as client:
                 self.assertEqual(_jooble_jobs(client, ["react"], []), [])
+
+    def test_jooble_location_is_sent_to_the_provider(self):
+        def handler(request):
+            self.assertEqual(json.loads(request.content), {
+                "keywords": "developer",
+                "page": "1",
+                "location": "Toronto",
+            })
+            return httpx.Response(200, json={"jobs": []})
+
+        with patch.dict(os.environ, {"JOOBLE_API_KEY": "test-key"}):
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                self.assertEqual(_jooble_jobs(client, ["developer"], [], "Toronto"), [])
 
     def test_board_url_maps_to_supported_public_board(self):
         self.assertEqual(
