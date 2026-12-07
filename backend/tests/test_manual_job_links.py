@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import unittest
 from datetime import datetime, timezone
@@ -151,6 +152,47 @@ class ManualJobLinkScraperTests(unittest.TestCase):
         self.assertEqual(jobs[0]["source"], "Manual")
         self.assertNotIn(("my.greenhouse.io", "/jobs/akersystems/5049689101"), requests)
 
+    def test_imports_greenhouse_embed_job_app_link_through_public_board_api(self):
+        requests = []
+        posting = {
+            "id": 5040334101,
+            "title": "Salesforce Developer",
+            "company_name": "Reachdesk",
+            "location": {"name": "London"},
+            "content": "<p>Build Salesforce solutions.</p>",
+            "absolute_url": "https://job-boards.greenhouse.io/reachdesk/jobs/5040334101",
+        }
+
+        def handler(request):
+            requests.append((request.url.host, request.url.path))
+            if request.url.path == "/robots.txt":
+                return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+            if request.url.host == "boards-api.greenhouse.io":
+                self.assertEqual(
+                    request.url.path,
+                    "/v1/boards/reachdesk/jobs/5040334101",
+                )
+                return httpx.Response(200, json=posting)
+            self.fail(f"Unexpected Greenhouse request: {request.url}")
+
+        link = (
+            "https://job-boards.greenhouse.io/embed/job_app"
+            "?for=reachdesk&token=5040334101&jr_id=tracking"
+        )
+        with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+            jobs, failures, stopped = _scrape_manual_job_links(client, [link])
+
+        self.assertEqual(failures, [])
+        self.assertIsNone(stopped)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["title"], "Salesforce Developer")
+        self.assertEqual(jobs[0]["company"], "Reachdesk")
+        self.assertEqual(
+            jobs[0]["url"],
+            "https://job-boards.greenhouse.io/reachdesk/jobs/5040334101",
+        )
+        self.assertNotIn(("job-boards.greenhouse.io", "/embed/job_app"), requests)
+
     def test_does_not_fetch_a_page_disallowed_by_robots(self):
         requested = []
 
@@ -203,29 +245,86 @@ class ManualJobLinkScraperTests(unittest.TestCase):
         self.assertIsNone(stopped)
         self.assertEqual(requested, ["/robots.txt", "/jobs/redirect"])
 
-    def test_stops_batch_on_http_429(self):
+    def test_robots_429_skips_only_that_host_and_continues_batch(self):
         requested = []
+        posting = {
+            "@type": "JobPosting",
+            "title": "Data Engineer",
+            "hiringOrganization": {"name": "Acme"},
+            "description": "Build data pipelines",
+        }
 
         def handler(request):
-            requested.append(request.url.path)
+            requested.append((request.url.host, request.url.path))
             if request.url.path == "/robots.txt":
+                if request.url.host == "careers.example.com":
+                    return httpx.Response(429)
                 return httpx.Response(200, text="User-agent: *\nAllow: /\n")
-            return httpx.Response(429)
-
-        with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
-            jobs, failures, stopped = _scrape_manual_job_links(
-                client,
-                [
-                    "https://careers.example.com/jobs/one",
-                    "https://careers.example.com/jobs/two",
-                ],
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=f'<script type="application/ld+json">{json.dumps(posting)}</script>',
             )
 
-        self.assertEqual(jobs, [])
-        self.assertIn("HTTP 429", stopped)
+        with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+            with patch.dict(os.environ, {
+                "JOB_SCRAPE_MAX_RETRIES": "0",
+                "JOB_SCRAPE_RETRY_DELAY_SECONDS": "0",
+            }):
+                with patch("app.scraper.time.sleep"):
+                    jobs, failures, stopped = _scrape_manual_job_links(client, [
+                        "https://careers.example.com/jobs/one",
+                        "https://careers.example.com/jobs/two",
+                        "https://other.example.com/jobs/three",
+                    ])
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["title"], "Data Engineer")
+        self.assertIsNone(stopped)
         self.assertEqual(len(failures), 2)
+        self.assertIn("HTTP 429", failures[0]["reason"])
         self.assertIn("Not requested", failures[1]["reason"])
-        self.assertEqual(requested, ["/robots.txt", "/jobs/one"])
+        self.assertEqual(requested, [
+            ("careers.example.com", "/robots.txt"),
+            ("other.example.com", "/robots.txt"),
+            ("other.example.com", "/jobs/three"),
+        ])
+
+    def test_retries_transient_robots_429_before_fetching_job_page(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request.url.path)
+            if request.url.path == "/robots.txt" and requests.count("/robots.txt") == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            if request.url.path == "/robots.txt":
+                return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=(
+                    '<script type="application/ld+json">'
+                    '{"@type":"JobPosting","title":"Data Engineer",'
+                    '"hiringOrganization":{"name":"Acme"}}'
+                    "</script>"
+                ),
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+            with patch.dict(os.environ, {
+                "JOB_SCRAPE_MAX_RETRIES": "1",
+                "JOB_SCRAPE_RETRY_DELAY_SECONDS": "0",
+            }):
+                with patch("app.scraper.time.sleep"):
+                    jobs, failures, stopped = _scrape_manual_job_links(
+                        client,
+                        ["https://careers.example.com/jobs/one"],
+                    )
+
+        self.assertEqual(failures, [])
+        self.assertIsNone(stopped)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(requests, ["/robots.txt", "/robots.txt", "/jobs/one"])
 
 
 class ManualJobLinkApiTests(unittest.TestCase):

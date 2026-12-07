@@ -1585,7 +1585,7 @@ export function ManualJobLinks() {
       <p className="mut">
         Paste up to 50 public HTTPS job-page links, one per line. Pages must allow access in robots.txt
         and expose readable job details (JobPosting JSON-LD, SmartRecruiters metadata, or public Greenhouse job-board data).
-        Links that cannot be read will be reported; HTTP 403 or 429 stops the remaining batch.
+        Links that cannot be read will be reported; a 403 or 429 skips later links on that host but does not stop unrelated links.
       </p>
       <div className="card grid" style={{ padding: 20, margin: "16px 0" }}>
         <label className="mut">
@@ -1627,7 +1627,16 @@ export function ManualJobLinks() {
           {result.duplicates.length > 0 && (
             <details>
               <summary>View duplicate links</summary>
-              <ul>{result.duplicates.map((job) => <li key={job.id}>{job.title} — {job.company}</li>)}</ul>
+              <ul>{result.duplicates.map((job) => {
+                const title = [job.title, job.company].filter(Boolean).join(" — ");
+                return (
+                  <li key={job.id}>
+                    {title || (job.url
+                      ? <a href={job.url} target="_blank" rel="noreferrer">{job.url}</a>
+                      : "Existing job (details unavailable)")}
+                  </li>
+                );
+              })}</ul>
             </details>
           )}
           {result.failed.length > 0 && (

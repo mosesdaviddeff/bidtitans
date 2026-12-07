@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -234,7 +234,9 @@ def _job_result(
 
 
 class _ManualJobRequestBlocked(Exception):
-    pass
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _validate_manual_job_url(value: str, public_host_cache: dict[str, bool]) -> str:
@@ -282,18 +284,29 @@ def _validate_manual_job_url(value: str, public_host_cache: dict[str, bool]) -> 
 
 def _manual_job_robots(client, origin: str, robots_cache: dict):
     if origin in robots_cache:
-        return robots_cache[origin]
+        cached = robots_cache[origin]
+        if isinstance(cached, _ManualJobRequestBlocked):
+            raise _ManualJobRequestBlocked(
+                f"Not requested because {origin} returned HTTP {cached.status_code} earlier in this batch.",
+                cached.status_code,
+            )
+        return cached
     try:
-        response = client.get(
+        response = _request_with_retry(
+            client,
+            "GET",
             f"{origin}/robots.txt",
             follow_redirects=False,
         )
     except httpx.HTTPError as error:
         raise ValueError(f"Could not check robots.txt ({type(error).__name__}).") from error
     if response.status_code in {403, 429}:
-        raise _ManualJobRequestBlocked(
-            f"Stopped after robots.txt returned HTTP {response.status_code} for {origin}."
+        error = _ManualJobRequestBlocked(
+            f"robots.txt returned HTTP {response.status_code} for {origin}; later links on this host will be skipped.",
+            response.status_code,
         )
+        robots_cache[origin] = error
+        raise error
     if response.status_code not in {200, 404, 410}:
         raise ValueError(f"Could not verify robots.txt (HTTP {response.status_code}).")
     parser = urllib.robotparser.RobotFileParser()
@@ -324,9 +337,12 @@ def _fetch_manual_job_page(client, value: str, robots_cache: dict, public_host_c
                     current_url = urljoin(current_url, location)
                     continue
                 if response.status_code in {403, 429}:
-                    raise _ManualJobRequestBlocked(
-                        f"Stopped after a job page returned HTTP {response.status_code}."
+                    error = _ManualJobRequestBlocked(
+                        f"A job page on {origin} returned HTTP {response.status_code}; later links on this host will be skipped.",
+                        response.status_code,
                     )
+                    robots_cache[origin] = error
+                    raise error
                 if response.status_code != 200:
                     raise ValueError(f"Job page returned HTTP {response.status_code}.")
                 try:
@@ -412,6 +428,18 @@ def _greenhouse_manual_reference(url: str) -> tuple[str, str] | None:
     parsed = urlparse(url)
     host = (parsed.hostname or "").casefold()
     parts = [part for part in parsed.path.split("/") if part]
+    if (
+        host in {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
+        and parsed.path.rstrip("/").casefold() == "/embed/job_app"
+    ):
+        query = parse_qs(parsed.query)
+        company_slug = query.get("for", [""])[0]
+        posting_id = query.get("token", [""])[0]
+        if (
+            re.fullmatch(r"[A-Za-z0-9._-]+", company_slug)
+            and re.fullmatch(r"\d+", posting_id)
+        ):
+            return company_slug, posting_id
     if host == "my.greenhouse.io" and len(parts) >= 3 and parts[0].casefold() == "jobs":
         company_slug, posting_part = parts[1], parts[2]
     elif (
@@ -518,13 +546,12 @@ def _manual_smartrecruiters_job(soup: BeautifulSoup, page_url: str) -> dict:
 def _scrape_manual_job_links(client, urls: list[str]):
     results = []
     failures = []
-    stopped = None
     robots_cache = {}
     public_host_cache = {}
     seen_urls = set()
     requested_pages = 0
 
-    for index, raw_url in enumerate(urls):
+    for raw_url in urls:
         url = str(raw_url or "").strip()
         try:
             validated_url = _validate_manual_job_url(url, public_host_cache)
@@ -565,18 +592,11 @@ def _scrape_manual_job_links(client, urls: list[str]):
                 results.append(_manual_job_posting(content, content_type, page_url))
         except _ManualJobRequestBlocked as error:
             failures.append({"url": url, "reason": str(error)})
-            stopped = str(error)
-            for remaining_url in urls[index + 1:]:
-                failures.append({
-                    "url": str(remaining_url or "").strip(),
-                    "reason": "Not requested because the batch stopped after an HTTP 403 or 429 response.",
-                })
-            break
         except ValueError as error:
             failures.append({"url": url, "reason": str(error)})
         except httpx.HTTPError as error:
             failures.append({"url": url, "reason": f"Job page request failed ({type(error).__name__})."})
-    return results, failures, stopped
+    return results, failures, None
 
 
 def _apply_manual_url_key(url: str) -> str:
